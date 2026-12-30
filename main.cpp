@@ -4,42 +4,24 @@
 #include <unistd.h>
 #include <csignal>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
-#include <vector>
+#include <tuple>
+#include <unordered_map>
+#include <cstdint>
 
 using namespace std;
 
-struct Route {
-    string prefix;
-    string host;
-    int port;
+
+unordered_map<string, tuple<int, int, mutex*>> rt = {
+    {"/a", {9001, -1, new mutex}},
+    {"/b", {9002, -1, new mutex}},
+    {"/c", {9003, -1, new mutex}},
 };
 
-const vector<Route> ROUTES = {
-    {"/a", "127.0.0.1", 9001},
-    {"/b", "127.0.0.1", 9002},
-    {"/c", "127.0.0.1", 9003},
-};
-
-int connectToBackend(const Route& route) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(route.port);
-    inet_pton(AF_INET, route.host.c_str(), &address.sin_addr);
-
-    if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-bool sendAll(int fd, const string& data) {
+bool send(int fd, const string& data) {
     size_t sent = 0;
     while (sent < data.size()) {
         ssize_t n = send(fd, data.data() + sent, data.size() - sent, 0);
@@ -49,74 +31,62 @@ bool sendAll(int fd, const string& data) {
     return true;
 }
 
-bool receiveMore(int fd, string& into) {
+string get_res(int backend) {
+    string res;
     char buffer[4096];
-    ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
-    if (n <= 0) return false;
-    into.append(buffer, n);
-    return true;
+    size_t total = string::npos;
+    while (res.size() < total) {
+        ssize_t n = recv(backend, buffer, sizeof(buffer), 0);
+        if (n <= 0) break;
+        res.append(buffer, n);
+        size_t end = res.find("\r\n\r\n");
+        if (end != string::npos)
+            total = end + 4 + stoi(res.substr(res.find("Content-Length: ") + 16));
+    }
+    return res;
 }
 
-string makeResponse(const string& status) {
-    string body = status + "\n";
-    return "HTTP/1.1 " + status + "\r\n"
-           "Content-Type: text/plain\r\n"
-           "Content-Length: " + to_string(body.size()) + "\r\n"
-           "Connection: close\r\n"
-           "\r\n" +
-           body;
-}
-
-const Route* findRoute(const string& dest) {
-    string p = dest.substr(0, dest.find('?'));
-    for (const Route& route : ROUTES) {
-        if (p == route.prefix || p.rfind(route.prefix + "/", 0) == 0) return &route;
-    }
-    return nullptr;
-}
-
-void forward(int client, const string& dest, const Route& route) {
-    int backend = connectToBackend(route);
-    if (backend < 0) {
-        sendAll(client, makeResponse("502 Bad Gateway"));
-        return;
-    }
-
-    sendAll(backend,
-        "GET " + dest + " HTTP/1.1\r\n"
-        "Host: " + route.host + ":" + to_string(route.port) + "\r\n"
-        "Connection: close\r\n"
-        "\r\n");
-
-    string chunk;
-    while (receiveMore(backend, chunk)) {
-        if (!sendAll(client, chunk)) break;
-        chunk.clear();
-    }
-    close(backend);
-}
-
-void Hcl(int client) {
-    string data;
-    while (data.find("\r\n\r\n") == string::npos) {
-        if (!receiveMore(client, data)) {
-            close(client);
-            return;
-        }
-    }
-
+string get_dest(int client) {
+    uint32_t length = 0;
+    if (recv(client, &length, 4, MSG_WAITALL) != 4) return "dc";
+    length = ntohl(length);
+    string req(length, '\0');
+    if (recv(client, req.data(), length, MSG_WAITALL) != length) return "dc";
     string method, dest;
-    istringstream(data) >> method >> dest;
-    cout << dest + "\n" << flush;
+    istringstream(req) >> method >> dest;
+    return dest;
+}
 
-    const Route* route = findRoute(dest);
-    if (route) forward(client, dest, *route);
-    else sendAll(client, makeResponse("404 Not Found"));
-    close(client);
+void Hcl(int cl) {
+    while (true) {
+        string d = get_dest(cl);
+        if (d == "dc") break;
+
+        auto& [port, fd, lock] = rt.at(d);
+        lock->lock();
+        send(fd, "GET " + d + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        string res = get_res(fd);
+        lock->unlock();
+
+        uint32_t L = htonl(res.size());
+        send(cl, string(reinterpret_cast<char*>(&L), 4) + res);
+    }
+    close(cl);
 }
 
 int main() {
     signal(SIGPIPE, SIG_IGN);
+
+    for (auto& [d, row] : rt) {
+        auto& [port, handler, lock] = row;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in service{};
+        service.sin_family = AF_INET;
+        service.sin_port = htons(port);
+        inet_pton(AF_INET, "127.0.0.1", &service.sin_addr);
+        connect(fd, reinterpret_cast<sockaddr*>(&service), sizeof(service));
+        handler = fd;
+    }
 
     int port = 8080;
     int listener = socket(AF_INET, SOCK_STREAM, 0);
